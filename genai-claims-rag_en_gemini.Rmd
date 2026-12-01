@@ -1,0 +1,665 @@
+---
+title: "Claims triage with RAG (in R)"
+subtitle: "**Local **RAG**(<span style='background-color: #b2f4f4c0;'>Retrieval</span>-<span style='background-color: #7FFF00;'>Augmented</span> <span style='background-color: #FF8C69;'>Generation</span>) with a real LLM (Large Language Model): Google Gemini through the Google API** - From <span style='background-color: #FFFF00;'>**the idea**</span> to  <span style='background-color: #FFFF00;'>**the implementation**</span>: retrieval, generation, evaluation and business case"
+author: "Maurice Teko"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r packages, message=FALSE, warning=FALSE}
+rm(list = ls())
+library(jsonlite)
+library(knitr)
+library(ggplot2)
+library(ellmer)   # install.packages("ellmer"): calls the Google Gemini API from R
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", out.width = "90%")
+invisible(Sys.setlocale("LC_ALL", "C.UTF-8"))
+pct <- function(x) paste0(formatC(100 * x, format = "f", digits = 1), "%")
+```
+
+> **Disclaimer:**  
+<span style='background-color: #FFC0CB;'>The data I used here is purely ***synthetic (simulation data)***. The answer generator, however, is a **real LLM**: ***Google Gemini***, called through the Google API with the ***ellmer*** package^[ellmer is an R package that lets you call a real LLM (Gemini, Claude, GPT, etc.) from R. Here it does three things:
+° It sends the LLM the claim and the clauses found by the retrieval.
+° It enforces a structured output (`type_object`): coverage, decision, cited clause, priority, etc.
+° A guardrail in the notebook checks the citation: if the LLM cites a clause that is not among those retrieved, the answer is rejected and the claim goes to "to verify".
+The retrieval, the field extraction and the evaluation do not depend on the LLM.].  
+The API key is read from the environment variable `GOOGLE_API_KEY` (a free key can be created in Google AI Studio); it is never written in the notebook^[In `~/.Renviron` (then restart R): `GOOGLE_API_KEY=your-key`. On the free tier the number of requests per minute is limited, hence a pause of a few seconds between claims. Without a key, the notebook uses the predictions saved from a previous run if they exist.].  
+The figures measure this **synthetic setup**: templated claims, 34 fictitious clauses. They say little about the quality on real claims.</span>
+
+
+
+# Overview
+
+
+The steps, in order:
+
+1. **The problem to solve: <span class="underline">Automated & Accelerating new insurance Claims Triaging</span>** 
+2. **The process**
+3. **Step 1: The data we used - synthetic data**
+4. **Step 2: The RAG pipeline (retrieval, then generation with Google Gemini)**
+5. **Step 3: Evaluation on the test set**
+6. **Step 4: Illustrative business case**
+7. **Limits and next steps**
+
+# The problem to solve: Automated & accelerating new insurance Claims triaging  
+
+**The problem** :   
+
+<span style='background-color: #b2f4f4c0;'>**Every day, our claims handlers** receive new insurance claims submitted as **unstructured free text** (emails, written statements, incident reports)</span>.    
+A handler reads it, looks for the clause in the general conditions that applies, then decides: **covered**, **excluded** or **to verify**.  
+This manual look-up process creates operational bottlenecks, extends the time-to-settlement for our policyholders, and increases operational costs.  
+   
+**How to solve this problem?** :   
+
+The goal of this project is to implement an AI assistant that automates the initial contract mapping and pre-triage phase. 
+The core directive of this initiative is to **accelerate processing speed without losing traceability**.   The system will not make opaque automated decisions; instead, it acts as a **co-pilot** where **every single recommendation is legally justified by citing the specific contract clause**.
+
+**Two possible approaches** :
+
+° **Supervised classification** (classic **NLP** - Natural Language Processing): often more accurate, but it requires labelling thousands of claims beforehand (and specifically in **Belgium**, we have to take the language into account, which multiplies the cost. Is it in **Dutch**, **French**, **German**, **English**, a **mix of several languages**,...), and retraining whenever the contract changes. It does not cite a clause.
+
+° **RAG** (*retrieval-augmented generation*): first retrieve the relevant clauses, then generate a structured output from them alone. No labels needed, the clauses can be edited without retraining, and the citation is native.
+
+
+
+
+# The process
+The process has four steps.
+
+```{r schema, echo=FALSE, fig.cap="Execution order of the scripts and files produced."}
+
+include_graphics("E:/data/Projects/Gen_AI_business_case_with_RAG/Triage_et_extraction_de_sinistre/genai-claims-rag/R_genai-claims-rag-API-free/docs/process_scripts_en.png")
+```
+
+| Step | Command | Output |
+|:--:|:--|:--|
+| 1 | `Rscript R_genai-claims-rag-API-free/gen_data.R` | `data/conditions_generales.md`, `data/claims.csv` |
+| 2 | `Rscript R_genai-claims-rag-API-free/run_eval.R` | `results/metrics.json`, `predictions.csv`, `selective_curve.csv` |
+| 3 | `Rscript R_genai-claims-rag-API-free/make_figures.R` | `results/figures/fig1…fig3` |
+| 4 | `Rscript R_genai-claims-rag-API-free/roi.R` | `results/roi.csv` |
+
+Steps 1 to 4 are scripts. The calls to Google Gemini are made **inside this notebook** (section "Generation with Google Gemini"); they need `GOOGLE_API_KEY`.
+
+# Step 1: The synthetic data
+
+The goal here is to simulate our own dataset so that we can run the project and give an overview of what is possible in record time, without waiting for the real data.
+Of course, with real data we could know the real distributions of claims and be more precise in the simulation while taking **GDPR** into account (by removing the personal side of the data)-for that synthetic data is an amazing solution, here to be honest we call it synthetic but it's purely simulation.
+
+This step produces two files in `data/`:
+
+°  The **general conditions** (34 fictitious clauses, home and motor) and
+
+°  **438 labelled claims**.
+
+
+
+
+```{r gen-data}
+gen <- new.env()
+source("gen_data.R", local = gen, encoding = "UTF-8")
+```
+
+
+
+> **And why do we need to label the claims?**    
+Labels are the ground truth. Without them you can run the pipeline but you can’t tell whether it is right.
+In this project each claim carries the expected answer: the correct clause (clause_id), the coverage (garantie), the decision (**couvert**, **exclu** or **a_verifier**), the priority and the **"to verify"** flag. They are used for three things:  
+° **Evaluation**. Every metric compares a prediction with a label. Without labels we would have outputs but no accuracy figure.     
+° **Tuning**. The confidence threshold for automation is chosen on the 176 dev claims, where the labels tell you what accuracy you get at each threshold. Then it is checked on the 262 test claims.    
+° **The supervised baseline**. The baseline model (multinom) is trained on the dev labels. This is where labelling cost matters. The RAG needs labels only to measure and tune, while the baseline needs them to work at all.     
+The baseline scores higher on this synthetic data (0.91 against 0.76 decision accuracy), but it needs labelled history and the RAG doesn’t. So the labels  depend on the approach:  
+° **RAG**: you need a small labelled set, enough to measure it and set the threshold.     
+° **Supervised model**: you need many labels, and you have to relabel when the clauses change.    
+In a real project, an expert would label a sample of real claims. Here the generator labels them for free, because it creates each claim from a known clause. That is also why the priority and flag metrics are almost perfect by construction.
+
+
+
+## The clauses
+
+Each clause carries a **product** (`HAB` or `AUTO`), meaning (`Habitation`, i.e. home, or `Automobile`, i.e. motor), a **coverage** (`garantie`) and a **type**.
+The type is what decides the answer: a coverage, deductible or ceiling clause leads to **"covered"**, an exclusion to **"excluded"**, a conditional or procedural clause to **"to verify"**.
+
+```{r clauses-table}
+cl <- do.call(rbind, lapply(gen$clauses, function(x)
+  data.frame(clause = x$id, produit = x$produit, garantie = x$garantie, type = x$type, titre = x$titre)))
+kable(table(produit = cl$produit, type = cl$type), caption = "Number of clauses by product and by type")
+```
+
+And the list of clauses.
+```{r clauses-liste}
+rmarkdown::paged_table(cl)
+```
+
+Here is one clause in full, as it is written in `data/conditions_generales.md` (the document base that the RAG indexes):
+
+```{r une-clause}
+x <- gen$clauses[[which(cl$clause == "AUTO-RC-X")]]
+cat(paste0("### Article ", x$id, " — ", x$titre), sprintf("[produit: %s | garantie: %s | type: %s]", x$produit, x$garantie, x$type),
+    strwrap(x$texte, 110), sep = "\n")
+```
+
+## The claims
+
+Each claim is a free text written from template sentences, with an amount, sometimes supporting documents or a reporting delay, then noise.
+
+```{r donnees}
+claims <- read.csv("data/claims.csv", encoding = "UTF-8", na.strings = "", stringsAsFactors = FALSE)
+kable(addmargins(table(set = claims$split, decision = claims$decision)), caption = "Claims by set and by expected decision")
+```
+
+Five claims drawn at random, with their labels:
+
+```{r exemples}
+set.seed(7)
+kable(claims[sample(nrow(claims), 5), c("texte", "clause_id", "decision", "priorite", "montant_eur")], row.names = FALSE)
+```
+
+The labels are not guessed: they are **computed by rules** from the clause used to write the claim.
+
+- **Decision**: it comes from the clause type (see above).
+- **Priority**: high if an injury or an uninhabitable home is mentioned, if the amount reaches €8,000 or if it is a fire; low below €1,500; medium otherwise, including when there is no amount.
+- **"To verify" flag**: 1 if the decision is "to verify", if the reporting delay exceeds 8 days, or if the amount reaches €8,000 without supporting documents.
+
+One claim in detail, field by field:
+
+```{r un-dossier}
+one <- claims[claims$clause_id == "HAB-VOL-P", ][1, ]
+cat(strwrap(one$texte, 110), sep = "\n")
+kable(data.frame(field = names(one)[-3], value = unlist(one[-3]), row.names = NULL))
+```
+
+The texts deliberately contain noise: pleasantries, contract number, typos, accents removed.   
+This is what makes the retrieval hard, and what brings these synthetic data a little closer to real claims.  
+
+***And then this noise, inadequate here, is the basis of so many things for turning a deterministic model into a stochastic model(real life predictive model) and then a Bayesian one, a whole associated statistical theory!!!***
+
+# Step 2: The RAG   
+First of all, what is the purpose of a ***RAG***.    
+
+>**Google Model AI definition:**  
+<span style='background-color: #00FF00;'>**The primary purpose of Retrieval-Augmented Generation (RAG) is to optimize the output of a Large Language Model (LLM) by pulling relevant, real-time, or private information from external knowledge bases before generating a response. Instead of relying solely on the static data a model was originally trained on, RAG acts like an "open-book exam" for AI. It dramatically improves the quality of AI responses by addressing three core limitations of standard LLMs (Eliminating "Hallucinations", Accessing Private or Proprietary Data,Maintaining Real-Time / Current Information)**</span>
+
+
+The code is written without a search library, to show the mechanics.   
+
+1. **Cleaning** of the query: we remove the sentences that carry an amount, supporting documents or a delay.   
+These fields are extracted separately, and leaving them in the query pollutes the search.
+
+2. **Product filter**: the contract is known, so we search only among the home or motor clauses.
+
+3. **Retrieval**: two lexical scores^[A lexical score measures the similarity between the query and a clause based on the words they have in common, without understanding the meaning.
+A semantic model (embeddings) would instead compare the meaning.], **BM25**^[same idea, with two improvements. The repetition of a word is capped (the tenth "fire" adds almost nothing more), and the length of the clause is taken into account so as not to favour long texts. It is the standard of classic search engines.] and **TF-IDF**^[a word counts more if it is frequent in the clause (TF) and rare across all the clauses (IDF). "Fire" is discriminating, "coverage" is not. Each clause and the query become weight vectors, and we measure their angle (cosine similarity).], combined by **rank fusion (RRF - Reciprocal Rank Fusion)**^[(BM25 and TF-IDF produce scores on different scales, which cannot be added. So we go through their ranks:
+score = 1/(60 + BM25 rank) + 1/(60 + TF-IDF rank)
+A clause that is well ranked by both methods rises to the top. The constant 60 is the usual value: it prevents a single 1st rank from crushing everything else.].
+
+4. **Generation with a real LLM**: Google Gemini receives the claim and **only the retrieved clauses**, and returns a structured JSON: coverage, decision, cited clause, priority, "to verify" flag and a short justification.
+
+5. **Guardrail**: if the cited clause is not among the retrieved ones, the answer is rejected and the claim goes to "to verify".
+
+6. **Confidence threshold**: the gap between the two best BM25 scores decides whether the claim goes to automatic processing or to human review.  
+
+**Here is the steps of the RAG pipeline script**  
+
+> In the diagrams, section 14 is `simulated_llm()`, the rule-based generator of `rag.R`. **In this notebook it is replaced by the call to Gemini** (next section); the retrieval, the field extraction and the confidence are the same.
+
+## RAG pipeline  
+
+### RAG pipeline-part I
+
+```{r rag-diagram0}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(1)
+```
+
+
+### RAG pipeline-part II
+
+
+```{r rag-diagram1}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(2)
+```
+
+
+### RAG pipeline-part III
+
+
+```{r rag-diagram2}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(3)
+```
+
+
+### RAG pipeline-part IV
+
+
+```{r rag-diagram3}
+source("make_rag_parts.R")
+ #fig.width = 12, fig.height = rag_part_height(1)   # then 2, 3, 4
+draw_rag_part(4)
+```
+
+## Generation with Google Gemini
+
+### Loading the pipeline and the clauses
+
+The retrieval functions come from `rag.R` (the generator `simulated_llm()` defined there is **not** used).
+The LLM needs the **full text** of the clauses, not only their titles, so we read it from `conditions_generales.md`.
+
+```{r demo-setup}
+source("rag.R")
+chunks <- load_chunks("data/conditions_generales.md")
+ix <- build_index(chunks)
+cat(length(chunks), "chunks,", length(ix$clause_ids), "clauses indexed\n")
+
+md <- readLines("data/conditions_generales.md", encoding = "UTF-8")
+starts <- grep("^### Article ", md)
+clause_text <- setNames(vapply(seq_along(starts), function(i) {
+  end <- if (i < length(starts)) starts[i + 1] - 1 else length(md)
+  seg <- md[starts[i]:end]
+  paste(seg[nzchar(trimws(seg))], collapse = "\n")
+}, ""), sub("^### Article (\\S+).*", "\\1", md[starts]))
+missing <- setdiff(ix$clause_ids, names(clause_text))
+if (length(missing)) {                       # fallback: title only
+  warning("Clause text not found for: ", paste(missing, collapse = ", "))
+  clause_text[missing] <- ix$cl$titre[match(missing, ix$clause_ids)]
+}
+```
+
+### Settings
+
+```{r llm-setup}
+GOOGLE_KEY <- Sys.getenv("GOOGLE_API_KEY")
+if (!nzchar(GOOGLE_KEY)) GOOGLE_KEY <- Sys.getenv("GEMINI_API_KEY")
+LLM_MODEL <- "gemini-2.5-flash-lite"   # fast and cheap; change it to try another Gemini model
+LLM_K     <- 3                         # number of clauses given to the LLM
+LLM_N     <- Inf                       # number of test claims to run; use 10 for a first trial
+LLM_SLEEP <- 4                         # seconds between two calls (free-tier rate limit)
+dir.create("results", showWarnings = FALSE)
+LLM_CACHE <- file.path("results", paste0("preds_llm_", LLM_MODEL, ".rds"))   # checkpoint: a run can be resumed
+preds_cached <- if (file.exists(LLM_CACHE)) readRDS(LLM_CACHE) else NULL
+llm_ready <- nzchar(GOOGLE_KEY) || !is.null(preds_cached)
+if (!llm_ready) message("No GOOGLE_API_KEY and no saved predictions: the Gemini results are skipped.")
+cat("Model:", LLM_MODEL, "| key found:", nzchar(GOOGLE_KEY), "| saved predictions:", if (is.null(preds_cached)) 0 else nrow(preds_cached), "\n")
+```
+
+### The instructions and the structured output
+
+The **system prompt** gives the role and the business rules. The **output type** forces the answer into a fixed JSON,
+so that it can be read by R without parsing free text.
+
+```{r llm-prompt}
+SYSTEM_PROMPT <- paste(
+  "You are an assistant for insurance claims handlers in Belgium. You pre-triage ONE claim using ONLY the contract clauses supplied.",
+  "The claim is written in French. The 'justification' field must be in English, two sentences at most.",
+  "Rules:",
+  "- Choose the ONE supplied clause that decides the claim and cite its clause_id exactly as written. Never cite a clause that is not supplied.",
+  "- decision: 'couvert' if the clause grants cover (coverage, deductible or ceiling clause); 'exclu' if an exclusion clause applies; 'a_verifier' if the clause is conditional or procedural, or if the supplied clauses do not allow a decision.",
+  "- priorite: 'haute' if an injury or an uninhabitable home is mentioned, if the amount is 8000 EUR or more, or if it is a fire; 'basse' if the amount is below 1500 EUR; 'moyenne' otherwise, including when there is no amount.",
+  "- flag_verif: TRUE if the decision is 'a_verifier', or the reporting delay exceeds 8 days, or the amount is 8000 EUR or more without supporting documents; otherwise FALSE.",
+  sep = "\n")
+
+claim_type <- type_object(
+  "Pre-triage of one insurance claim",
+  garantie      = type_string("Coverage (garantie) of the cited clause, for example vol, incendie, rc_auto"),
+  clause_citee  = type_string("clause_id of the clause that decides the claim, copied exactly from the supplied clauses"),
+  decision      = type_enum(values = c("couvert", "exclu", "a_verifier"), description = "Decision"),
+  priorite      = type_enum(values = c("haute", "moyenne", "basse"), description = "Priority of the claim"),
+  flag_verif    = type_boolean("TRUE if a human must verify this claim"),
+  justification = type_string("One or two sentences in English justifying the decision with the cited clause")
+)
+```
+
+### One claim, step by step
+
+`retrieve()` finds the clauses and the confidence, `build_prompt()` writes the message sent to Gemini, `call_gemini()` calls the API (3 attempts),
+and `llm_triage()` chains everything and applies the **guardrail**.
+
+```{r llm-functions}
+retrieve <- function(claim, k = LLM_K) {          # same retrieval and same confidence as run_pipeline()
+  r <- search(ix, clean_query(claim$texte), "rrf", product = claim$produit)
+  top <- r$order[seq_len(k)]
+  b1 <- r$bm25[top[1]]; b2 <- r$bm25[top[2]]
+  list(top = top, confidence = if (b1 > 0) max(0, min(1, (b1 - b2) / b1)) else 0)
+}
+
+build_prompt <- function(claim, top, fields) {
+  ids <- ix$clause_ids[top]
+  sprintf("CLAIM (product: %s):\n%s\n\nFIELDS EXTRACTED BY REGEX: amount = %s; reporting delay = %s; severity word present = %s; supporting documents mentioned = %s\n\nSUPPLIED CLAUSES, best first:\n%s",
+          claim$produit, claim$texte,
+          ifelse(is.na(fields$montant), "none", paste(fields$montant, "EUR")), ifelse(is.na(fields$delai), "none", paste(fields$delai, "days")),
+          fields$gravite, fields$justificatifs, paste(clause_text[ids], collapse = "\n\n"))
+}
+
+new_chat <- function() {
+  args <- list(system_prompt = SYSTEM_PROMPT, model = LLM_MODEL, api_key = GOOGLE_KEY, echo = "none")
+  if ("params" %in% getNamespaceExports("ellmer")) args$params <- ellmer::params(temperature = 0)   # as deterministic as possible
+  do.call(ellmer::chat_google_gemini, args)
+}
+
+call_gemini <- function(prompt, tries = 3) {      # returns the structured list, or list(.error = "...")
+  err <- NULL
+  for (a in seq_len(tries)) {
+    out <- tryCatch({
+      chat <- new_chat()
+      if (is.function(chat$chat_structured)) chat$chat_structured(prompt, type = claim_type)
+      else chat$extract_data(prompt, type = claim_type)               # older ellmer versions
+    }, error = function(e) e)
+    if (!inherits(out, "error")) return(out)
+    err <- conditionMessage(out); Sys.sleep(5 * a)
+  }
+  list(.error = err)
+}
+
+llm_triage <- function(claim) {                   # claim = one row of claims; returns one row
+  rt <- retrieve(claim); ids <- ix$clause_ids[rt$top]
+  f <- extract_fields(claim$texte)
+  o <- call_gemini(build_prompt(claim, rt$top, f))
+  status <- if (!is.null(o$.error)) "api_error" else if (!(o$clause_citee %in% ids)) "guardrail" else "ok"
+  if (status == "ok") {
+    dec <- o$decision; flag <- as.integer(isTRUE(o$flag_verif))
+  } else {                                         # guardrail: the citation is not among the retrieved clauses (or the call failed)
+    dec <- "a_verifier"; flag <- 1L
+  }
+  data.frame(claim_id = claim$claim_id,
+             pred_garantie = if (status == "api_error") NA_character_ else o$garantie,
+             pred_decision = dec,
+             pred_clause = if (status == "api_error") NA_character_ else o$clause_citee,
+             pred_priorite = if (status == "api_error") NA_character_ else o$priorite,
+             pred_montant = f$montant, pred_delai = f$delai, pred_flag = flag,
+             confidence = round(rt$confidence, 6), top3 = paste(ids, collapse = ";"),
+             status = status,
+             justification = if (status == "api_error") o$.error else o$justification,
+             stringsAsFactors = FALSE)
+}
+```
+
+Here is the message sent to Gemini for the first claim of the test set (no API call yet):
+
+```{r demo-prompt}
+ex <- claims[claims$split == "test", ][1, ]
+rt <- retrieve(ex)
+cat(strwrap(build_prompt(ex, rt$top, extract_fields(ex$texte)), 120, simplify = TRUE), sep = "\n")
+```
+
+### Running it on the claims
+
+`run_llm()` goes through the claims one by one and **saves a checkpoint** every 10 claims in `results/`: if the run stops (quota, network), run the chunk again and it resumes.
+Note that 262 claims at ~4 seconds per claim takes about 18–20 minutes on the free tier. **To test first on a small batch, set `LLM_N <- 10` above.**
+To restart from scratch, delete the `.rds` file.
+
+```{r llm-run-fn}
+run_llm <- function(df, cache = LLM_CACHE, sleep = LLM_SLEEP) {
+  done <- if (file.exists(cache)) readRDS(cache) else NULL
+  todo <- df[!df$claim_id %in% done$claim_id, ]
+  for (i in seq_len(nrow(todo))) {
+    done <- rbind(done, llm_triage(todo[i, ]))
+    if (i %% 10 == 0 || i == nrow(todo)) { saveRDS(done, cache); message(sprintf("%d / %d claims done", i, nrow(todo))) }
+    Sys.sleep(sleep)
+  }
+  done
+}
+```
+
+```{r llm-run, eval=llm_ready}
+test_df <- claims[claims$split == "test", ]
+if (is.finite(LLM_N)) test_df <- head(test_df, LLM_N)
+preds <- if (nzchar(GOOGLE_KEY)) run_llm(test_df) else preds_cached
+preds <- preds[preds$claim_id %in% test_df$claim_id, ]
+table(status = preds$status)
+```
+
+`ok` = valid answer; `guardrail` = cited clause not among the retrieved ones (claim sent to "to verify"); `api_error` = the call failed 3 times.
+
+## Evaluation of the RAG pipeline    
+
+Here is the process of Evaluation of the RAG pipeline on the test set (only extra package: nnet)
+
+### Evaluation of pipeline-part I
+
+```{r draw_eval_part1}
+source("make_eval_parts.R")
+draw_eval_part(1)
+```
+
+
+### Evaluation of pipeline-part II
+
+```{r draw_eval_part2}
+source("make_eval_parts.R")
+draw_eval_part(2)
+```
+
+### Evaluation of pipeline-part III
+
+```{r draw_eval_part3}
+source("make_eval_parts.R")
+draw_eval_part(3)
+```
+
+### Evaluation of pipeline-part IV
+
+```{r draw_eval_part4}
+source("make_eval_parts.R")
+draw_eval_part(4)
+```
+
+## Demonstration on one claim
+
+
+**let us recall the general conditions** (indexed above).
+
+**We take the first claim of the test set**.
+
+```{r demo-claim2, message=FALSE, warning=FALSE}
+cat("Claim:\n", ex$texte, "\n\n")
+```
+
+**Query after cleaning**.
+```{r demo-claim3 , message=FALSE, warning=FALSE}
+cat("Query after cleaning:\n", clean_query(ex$texte), "\n\n")
+str(extract_fields(ex$texte))
+```
+
+**Here are the three best-ranked clauses (RRF fusion, product filter on)**:
+
+```{r demo-top3}
+r <- search(ix, clean_query(ex$texte), "rrf", product = ex$produit)
+top <- r$order[1:3]
+kable(data.frame(rank = 1:3, clause = ix$clause_ids[top], type = ix$cl$type[top],
+                 title = ix$cl$titre[top], rrf_score = round(r$score[top], 4)), row.names = FALSE)
+```
+
+And the answer of Gemini for this claim, to compare with the expected label (it is simply the first row of the test set).
+
+```{r demo-sortie, eval=llm_ready}
+out <- if (nzchar(GOOGLE_KEY)) llm_triage(ex) else preds_cached[preds_cached$claim_id == ex$claim_id, ]
+kable(data.frame(field = c("cited clause", "decision", "priority", "to-verify flag"),
+                 predicted = c(out$pred_clause, out$pred_decision, out$pred_priorite, out$pred_flag),
+                 expected = c(ex$clause_id, ex$decision, ex$priorite, ex$flag_verif)), row.names = FALSE)
+cat("Status:", out$status, "\nJustification:", strwrap(out$justification, 110), sep = "\n")
+```
+
+# Step 3: evaluation on the test set
+
+The retrieval results are read from `results/metrics.json`, produced by `run_eval.R`: they do not depend on the generator.
+The results of the generation come from the Gemini predictions computed above.
+
+```{r metrics}
+m <- fromJSON("results/metrics.json")
+tab <- function(l) as.data.frame(t(sapply(l, unlist)))
+```
+
+## Retrieval
+
+Is the right clause among the first k? (`recall@k`^[These are two measures of retrieval quality: is the right clause (the one used to write the claim) in the results, and at which rank?], and `mrr`^[] for the mean reciprocal rank)
+
+`Recall@k`: the share of claims for which the right clause is among the first k retrieved.
+1. **`Recall@1`**: the right clause is ranked first.
+2. **`Recall@3`**: it is in the top 3.
+3. **Example**: out of 100 claims, if the right clause is 1st for 80 of them and in the top 3 for 92, then **`recall@1`** = 0.80 and **`recall@3`** = 0.92.
+This is useful because the generator only sees the k clauses retrieved: if the right one is not among them, it cannot cite it.
+
+`MRR (Mean Reciprocal Rank)`: for each claim, we take 1 / (rank of the right clause), then we average.
+
+1. **Rank 1** gives 1, rank 2 gives 0.5, rank 3 gives 0.33, rank 10 gives 0.1.
+2. **Example**: ranks 1, 2 and 4 give (1 + 0.5 + 0.25) / 3 ≈ 0.58.
+
+**The MRR rewards a good rank more than an average rank: going from rank 2 to rank 1 counts a lot, going from rank 9 to rank 10 hardly at all. It equals 1 if the right clause is always first.**
+
+**Difference**: `recall@k` is a yes/no (in the top k or not), whereas the MRR takes the exact position into account. Together they give the full picture.
+In run_eval.R, they are computed for BM25, TF-IDF and RRF, and this is what is used in the ablation.
+
+```{r retrieval-tab}
+kable(round(tab(m$retrieval), 4), caption = paste0("Test set, n = ", m$n_test))
+```
+
+**BM25 alone does almost as well as RRF fusion**: on this data, the fusion adds nothing.
+
+## What improved the retrieval
+
+```{r ablation-tab}
+ab <- tab(m$ablation_rrf)
+kable(round(ab[, c("recall@1", "recall@3", "recall@5")], 3),
+      caption = "Ablation (RRF fusion): from naive RAG to final RAG (retrieval only)")
+```
+
+```{r fig1, fig.height=4}
+abl <- data.frame(setting = rep(rownames(ab), 3), k = rep(c("recall@1", "recall@3", "recall@5"), each = nrow(ab)),
+                  value = unlist(ab[, c("recall@1", "recall@3", "recall@5")]))
+abl$setting <- factor(abl$setting, levels = rownames(ab))
+ggplot(abl, aes(setting, value, fill = k)) + geom_col(position = "dodge") + ylim(0, 1) +
+  labs(x = NULL, y = "share of claims", fill = NULL, title = "Retrieval ablation") + theme_minimal(base_size = 12)
+```
+
+The **product filter** and the **query cleaning** weigh more than score fusion: the administrative noise and the confusion between products were the real problems.
+
+## Decisions of Gemini
+
+```{r llm-eval-data, eval=llm_ready}
+eval_df <- merge(claims[claims$split == "test", ], preds, by = "claim_id")
+cat(nrow(eval_df), "test claims evaluated with", LLM_MODEL, "\n")
+```
+
+Confusion matrix and precision / recall / F1 per class for the decision (rows = expected, columns = predicted):
+
+```{r llm-eval-decision, eval=llm_ready}
+eval_classification <- function(y_true, y_pred) {
+  classes <- sort(unique(c(as.character(y_true), as.character(y_pred))))
+  cm <- table(Expected = factor(y_true, levels = classes), Predicted = factor(y_pred, levels = classes))
+  per_class <- do.call(rbind, lapply(classes, function(cl) {
+    tp <- cm[cl, cl]; fp <- sum(cm[, cl]) - tp; fn <- sum(cm[cl, ]) - tp
+    prec <- if ((tp + fp) > 0) tp / (tp + fp) else NA_real_
+    rec  <- if ((tp + fn) > 0) tp / (tp + fn) else NA_real_
+    f1   <- if (!is.na(prec) && !is.na(rec) && (prec + rec) > 0) 2 * prec * rec / (prec + rec) else NA_real_
+    data.frame(class = cl, support = sum(cm[cl, ]), precision = round(prec, 3), recall = round(rec, 3), F1 = round(f1, 3))
+  }))
+  list(accuracy = sum(diag(cm)) / sum(cm), macro_f1 = mean(per_class$F1, na.rm = TRUE), cm = cm, per_class = per_class)
+}
+res_dec <- eval_classification(eval_df$decision, eval_df$pred_decision)
+cat(sprintf("Accuracy: %s | Macro-F1: %.3f\n", pct(res_dec$accuracy), res_dec$macro_f1))
+kable(res_dec$cm, caption = "Confusion matrix of the decision")
+kable(res_dec$per_class, caption = "Per class", row.names = FALSE)
+```
+
+Cited clause, coverage, priority, and the guardrail:
+
+```{r llm-eval-clause, eval=llm_ready}
+in_top3 <- mapply(function(true_c, t3) true_c %in% strsplit(t3, ";")[[1]], eval_df$clause_id, eval_df$top3)
+kable(data.frame(
+  measure = c("Exact match of the cited clause", "Right clause among the retrieved top 3", "Coverage (garantie) accuracy",
+              "Priority accuracy", "Claims sent to 'to verify' by the guardrail", "Failed API calls"),
+  value = c(pct(mean(eval_df$pred_clause == eval_df$clause_id, na.rm = TRUE)), pct(mean(in_top3)),
+            pct(mean(eval_df$pred_garantie == eval_df$garantie, na.rm = TRUE)), pct(mean(eval_df$pred_priorite == eval_df$priorite, na.rm = TRUE)),
+            sprintf("%d / %d", sum(eval_df$status == "guardrail"), nrow(eval_df)), sum(eval_df$status == "api_error"))))
+```
+
+The priority rules and the flag rules are **given to Gemini in the prompt**: their accuracy measures how well it follows instructions, not what it understands about insurance.
+
+## RAG with Gemini or supervised model?
+
+The baseline is a multinomial regression (`nnet::multinom`) on TF-IDF, trained on the 176 dev claims (result read from `metrics.json`).
+
+```{r baseline-tab, eval=llm_ready}
+cmp <- data.frame(
+  model = c("Supervised baseline", paste0("RAG + ", LLM_MODEL), "Ceiling: right clause in the top 3"),
+  `decision accuracy` = pct(c(m$baseline_ml$decision_acc, res_dec$accuracy, mean(in_top3))), check.names = FALSE)
+kable(cmp)
+better <- if (res_dec$accuracy > m$baseline_ml$decision_acc) "RAG + Gemini" else "the supervised baseline"
+cat(sprintf("\nIn this run, the better decision accuracy is the one of %s (%s against %s).\n", better,
+            pct(max(res_dec$accuracy, m$baseline_ml$decision_acc)), pct(min(res_dec$accuracy, m$baseline_ml$decision_acc))))
+```
+
+Whatever the winner, the trade-off is the same. The supervised model needs many labels and is retrained when the contract changes. The RAG requires no labels, cites its sources and follows an edited clause without retraining.
+The ceiling is not a result: it is a bound, that of a perfect reader who would choose the right clause among the top 3.
+
+```{r fig2, eval=llm_ready, fig.height=3.5}
+ggplot(cmp, aes(reorder(model, -as.numeric(sub("%", "", `decision accuracy`))), as.numeric(sub("%", "", `decision accuracy`)) / 100)) +
+  geom_col(fill = "#2a78d6") + ylim(0, 1) + coord_flip() +
+  labs(x = NULL, y = "decision accuracy") + theme_minimal(base_size = 12)
+```
+
+## Automating with a safeguard
+
+A claim is **automated** if its confidence (gap between the two best BM25 scores) is at least the threshold; the others go to human review.
+The threshold `tau` was **chosen on dev** by `run_eval.R` to aim at 90% accuracy, with the previous rule-based generator. We apply it as is to the Gemini predictions.
+
+```{r selective-tab, eval=llm_ready}
+tau <- m$selective$tau
+auto <- eval_df$confidence >= tau
+ok <- eval_df$pred_decision == eval_df$decision
+kable(data.frame(
+  measure = c("Threshold (from dev, previous generator)", "Automated share (test)", "Accuracy of automated claims (test)", "Errors among automated claims"),
+  value = c(round(tau, 3), pct(mean(auto)), pct(mean(ok[auto])), paste(sum(!ok[auto]), "out of", sum(auto)))))
+```
+
+```{r fig3, eval=llm_ready, fig.height=4}
+th <- seq(0, 1, by = 0.01)
+curve <- do.call(rbind, lapply(th, function(t) { a <- eval_df$confidence >= t
+  data.frame(threshold = t, automated = mean(a), accuracy = if (any(a)) mean(ok[a]) else NA) }))
+ggplot(curve, aes(automated, accuracy)) + geom_line(colour = "#2a78d6", linewidth = 1) +
+  geom_hline(yintercept = 0.9, linetype = "dashed") + ylim(0, 1) +
+  labs(x = "share of claims automated", y = "accuracy of automated claims", title = "Accuracy vs automation (test set)") + theme_minimal(base_size = 12)
+```
+
+If the accuracy of the automated claims is below the 90% dashed line, **the threshold did not transfer**. It is a result that we keep. In practice, recalibrate it on dev **with Gemini** (`run_llm()` on the dev claims), with a margin.
+
+# Step 4: illustrative business case
+
+`R/roi.R` converts the automation and the error rate into hours saved, then into annual net gain. **Only these two rates are measured**; volume, costs and durations are assumptions to be replaced by the figures of the target company.
+The table below was computed from the rates saved in `metrics.json` (previous rule-based generator): to use the Gemini rates, update the two rates and run `roi.R` again.
+
+```{r roi-tab}
+roi <- read.csv("results/roi.csv", encoding = "UTF-8", check.names = FALSE)
+kable(roi, col.names = c("Scenario", "Automation", "Errors", "Minutes / claim", "Hours saved",
+                         "Gross gain (€)", "Net gain / year (€)", "Payback (months)"), format.args = list(big.mark = ","))
+```
+
+# Limits and next steps
+
+**Limits**
+
+- Data generated from templates, cleaner than real claims: the LLM has an easier job than on real e-mails.
+- The priority and the flag follow rules written in the prompt: they test instruction-following, not judgement.
+- A real LLM is not fully deterministic and the model can change: note the model name (`r LLM_MODEL`) with the results, and keep the saved predictions.
+- Lexical retrieval only, without embeddings.
+- The confidence threshold comes from the previous generator and is poorly calibrated for Gemini.
+- **Data protection**: the claim texts are sent to Google. With real claims, remove the personal data first, and check the terms of the offer used (the free tier is not meant for personal data; use a paid or enterprise offer such as Vertex AI).
+- Free-tier quotas: about 20 minutes for 262 claims, and calls can fail (`api_error`).
+
+**Next steps**
+
+1. Run Gemini on the **dev** claims and recalibrate the threshold with a margin.
+2. Give the LLM the top 5 clauses and compare with the top 3.
+3. Add embeddings and a re-ranker (`ragnar`) and compare with the lexical approach.
+4. Test on real, anonymised general conditions.
+5. Plug the same generator in `claims_mailbox.Rmd`, to triage the e-mails with Gemini.

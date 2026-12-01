@@ -1,0 +1,388 @@
+---
+title: "Triage de sinistres par RAG (en R)"
+subtitle: "**RAG locale avec un LLM simulé** - De <span style='background-color: #FFFF00;'>**l’idée**</span> à  <span style='background-color: #FFFF00;'>**l’implémentation**</span> : retrieval, évaluation et business case"
+author: "Maurice Teko"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r packages, message=FALSE, warning=FALSE}
+rm(list = ls())          
+library(keras3)          
+library(lime)            
+library(tidyquant)
+library(rsample)         
+library(recipes)         
+library(yardstick)       
+library(corrr)           
+library(readr)           
+library(ggplot2)
+library(forcats)
+library(tidyr)
+library(tidyverse)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", out.width = "90%")
+invisible(Sys.setlocale("LC_ALL", "C.UTF-8"))
+library(jsonlite)
+library(knitr)
+pct <- function(x) paste0(formatC(100 * x, format = "f", digits = 1), " %")
+```
+
+
+
+> **Disclaimer**   
+Toutes les données sont **synthétiques** et le générateur de réponse est un **LLM simulé**-règles-(en l'absence de clé API pour appeler un vrai modèle.)^[C’est une fonction R, simulated_llm() dans R_genai-claims-rag-API-free/rag.R, qui joue le rôle du LLM sans en être un.   
+Elle ne comprend pas le texte : elle applique des règles fixes.  
+utilisé en l'absence clé API pour appeler un vrai modèle.   
+Ce qu’elle fait, pour chaque déclaration :  
+1- Elle prend la clause classée première par le retrieval.  
+2- Garantie et clause citée : elle les recopie de cette clause.  
+3- Décision : elle vient du type de la clause. Une couverture, une franchise ou un plafond donne « couvert », une exclusion donne « exclu », une clause conditionnelle ou de procédure donne « à vérifier ».  
+4- Priorité et signal « à vérifier » : elle applique des règles sur le montant, le délai et les justificatifs, extraits du texte par des expressions régulières.   
+Ce qu’un vrai LLM ferait en plus : lire la déclaration et plusieurs clauses, puis choisir laquelle s’applique, même quand le retrieval se trompe de rang. Il rédigerait aussi la justification.].   
+Les chiffres mesurent le  **retrieval ** et la mécanique du pipeline, pas la qualité d’un vrai LLM. L’adaptateur  **ellmer**^[ellmer est un package R qui permet d’appeler un vrai LLM (Claude, GPT, etc.) depuis R. Un adaptateur est ici un petit morceau de code qui branche ce LLM sur le pipeline à la place du générateur simulé. Dans le projet, c’est R/llm_ellmer.R. Il fait trois choses :  
+° Il envoie au LLM la déclaration et les clauses retrouvées par le retrieval.  
+° Il impose une sortie structurée (type_object) : garantie, décision, clause citée, priorité, etc., au même format que simulated_llm().  
+° Il vérifie la citation : si le LLM cite une clause qui ne fait pas partie de celles retrouvées, la réponse est rejetée.    
+Le reste du pipeline ne change pas : retrieval, extraction des champs et évaluation fonctionnent pareil. Il suffit de remplacer simulated_llm() par l’appel ellmer. Il n’a jamais tourné avec une vraie clé API (R_genai-claims-rag-API-free/test_llm_adapter.R ne le teste que sans clé),].
+
+
+# Plan d'ensemble 
+
+Objectif : prédire quels clients vont quitter la banque (**churn**) avec un réseau de neurones.
+
+Les étapes, dans l'ordre :
+
+1. **Le problème à résoudre**  
+2. **Le process**  
+3. **Etape 1 : les données synthétiques**  
+4. **Etape 2 : le pipeline RAG**   
+5. **Etape 3 : évaluation sur le jeu de test**   
+6. **Etape 4 : business case illustratif**  
+7. **Du prototype à un vrai LLM**  
+8. **8 Limites et suite**  
+
+
+# Le problème à résoudre
+
+Une déclaration de sinistre arrive en texte libre.    
+Un gestionnaire la lit, cherche la clause des conditions générales qui s’applique, puis décide : **couvert**, **exclu** ou **à vérifier**.  
+Le but du projet est d’accélérer ce geste **sans perdre la traçabilité** : chaque décision cite la clause qui la justifie.  
+
+**Comment résoudre ce probleme ?**  
+
+*Deux approches possibles*:   
+
+° **Classification supervisée** (**NLP** classique- Natural Language Processing) : souvent plus précise, mais elle demande d’étiqueter des milliers de dossiers au préalable (et specifiquement en Belgique, nous devons tenir compte de la langue, ce qui multiplie le coup. Est ce en Neerlandais, Français, Allemand, Anglais, un mélange de plusieurs langues,...), et de réentraîner à chaque changement de contrat. Elle ne cite pas de clause.   
+
+° **RAG** (*retrieval-augmented generation*) : on retrouve d’abord les clauses pertinentes, puis on génère une sortie structurée à partir d’elles seules. Pas de labels nécessaires, les clauses sont modifiables sans réentraînement, et la citation est native.   
+
+
+
+
+# Le process 
+Le projet est  en quatre étapes. 
+
+```{r schema, echo=FALSE, fig.cap="Ordre d’exécution des scripts et fichiers produits."}
+
+include_graphics("E:/data/Projects/Gen_AI_business_case_with_RAG/Triage_et_extraction_de_sinistre/genai-claims-rag/R_genai-claims-rag-API-free/docs/process_scripts.png")
+```
+
+| Étape | Commande | Produit |
+|:--:|:--|:--|
+| 1 | `Rscript R_genai-claims-rag-API-free/gen_data.R` | `data/conditions_generales.md`, `data/claims.csv` |
+| 2 | `Rscript R_genai-claims-rag-API-free/run_eval.R` | `results/metrics.json`, `predictions.csv`, `selective_curve.csv` |
+| 3 | `Rscript R_genai-claims-rag-API-free/make_figures.R` | `results/figures/fig1…fig3` |
+| 4 | `Rscript R_genai-claims-rag-API-free/roi.R` | `results/roi.csv` |
+
+# Etape 1 : les données synthétiques
+
+L'objectif ici est de simuler notre propre jeu de données pour pouvoir lancer le projet et donner un aperçu de ce qu'il est possible de faire dans un temps record sans attendre les données réelles en jeu.  
+Bien évidemment avec les données réelles on pourrait connaitre les distributions réelles des sinistres et etre plus précis dans la simulation tout en tenant compte de **GDPR** (en enlevant le coté personnel des données).   
+
+Cette étape produit deux fichiers dans `data/` :   
+
+°  les **conditions générales** (34 clauses fictives, habitation et auto) et  
+
+°  **438 déclarations de sinistre** étiquetées.  
+
+
+```{r gen-data}
+gen <- new.env()
+source("gen_data.R", local = gen, encoding = "UTF-8")
+```
+
+
+## Les clauses
+
+Chaque clause porte un **produit** (`HAB` ou `AUTO`) sous entendu (`Habitation` ou `Automobile`), une **garantie** et un **type**.   
+Le type est ce qui décide de la réponse : une clause de couverture, de franchise ou de plafond mène à « couvert », une exclusion à « exclu », une clause conditionnelle ou de procédure à « à vérifier ».
+
+```{r clauses-table}
+cl <- do.call(rbind, lapply(gen$clauses, function(x)
+  data.frame(clause = x$id, produit = x$produit, garantie = x$garantie, type = x$type, titre = x$titre)))
+kable(table(produit = cl$produit, type = cl$type), caption = "Nombre de clauses par produit et par type")
+```
+
+Et  la liste des clauses.
+```{r clauses-liste}
+rmarkdown::paged_table(cl)
+```
+
+Voici une clause en entier, telle qu’elle est écrite dans `data/conditions_generales.md` (la base documentaire que le RAG indexe) :
+
+```{r une-clause}
+x <- gen$clauses[[which(cl$clause == "AUTO-RC-X")]]
+cat(paste0("### Article ", x$id, " — ", x$titre), sprintf("[produit: %s | garantie: %s | type: %s]", x$produit, x$garantie, x$type),
+    strwrap(x$texte, 110), sep = "\n")
+```
+
+## Les déclarations
+
+Chaque déclaration est un texte libre écrit à partir de phrases-types, avec un montant, parfois des justificatifs ou un délai de déclaration, puis du bruit.
+
+```{r donnees}
+claims <- read.csv("data/claims.csv", encoding = "UTF-8", na.strings = "", stringsAsFactors = FALSE)
+kable(addmargins(table(jeu = claims$split, décision = claims$decision)), caption = "Déclarations par jeu et par décision attendue")
+```
+
+Cinq déclarations tirées au hasard, avec leurs labels :
+
+```{r exemples}
+set.seed(7)
+kable(claims[sample(nrow(claims), 5), c("texte", "clause_id", "decision", "priorite", "montant_eur")], row.names = FALSE)
+```
+
+Les labels ne sont pas devinés : ils sont **calculés par des règles** à partir de la clause utilisée pour écrire la déclaration.
+
+- **Décision** : elle vient du type de clause (voir plus haut).
+- **Priorité** : haute si un blessé ou un logement inhabitable est mentionné, si le montant atteint 8 000 € ou s’il s’agit d’un incendie ; basse sous 1 500 € ; moyenne sinon, y compris sans montant.
+- **Signal « à vérifier »** : 1 si la décision est « à vérifier », si le délai de déclaration dépasse 8 jours, ou si le montant atteint 8 000 € sans justificatifs.
+
+Une déclaration en détail, champ par champ :
+
+```{r un-dossier}
+one <- claims[claims$clause_id == "HAB-VOL-P", ][1, ]
+cat(strwrap(one$texte, 110), sep = "\n")
+kable(data.frame(champ = names(one)[-3], valeur = unlist(one[-3]), row.names = NULL))
+```
+
+Les textes contiennent volontairement du bruit : formules de politesse, numéro de contrat, fautes de frappe, accents retirés. C’est ce qui rend le retrieval difficile, et ce qui rapproche un peu ces données synthétiques de vraies déclarations.    
+***Et puis ce bruit, inadéquat ici est la base de tellement de chose pour rendre un modele deterministe en modele stochastique et puis bayesien, toute une théorie statistique associée!!!*** 
+
+# Étape 2 : le pipeline RAG
+
+Le code est écrit sans bibliothèque de recherche, pour montrer la mécanique.
+
+1. **Nettoyage** de la requête : on retire les phrases qui portent un montant, des justificatifs ou un délai. Ces champs sont extraits à part, et les laisser dans la requête pollue la recherche.  
+
+2. **Filtre produit** : le contrat est connu, donc on cherche seulement parmi les clauses habitation ou auto.  
+
+3. **Retrieval** : deux scores lexicaux^[Un score lexical mesure la ressemblance entre la requête et une clause d’après les mots qu’elles ont en commun, sans comprendre le sens.    
+Un modèle sémantique (les embeddings) comparerait au contraire le sens.], **BM25**^[même idée, avec deux améliorations. La répétition d’un mot est plafonnée (le dixième « incendie » n’apporte presque rien de plus), et la longueur de la clause est prise en compte pour ne pas favoriser les textes longs. C’est le standard des moteurs de recherche classiques.] et **TF-IDF**^[un mot compte plus s’il est fréquent dans la clause (TF) et rare dans l’ensemble des clauses (IDF). « Incendie » est discriminant, « garantie » ne l’est pas. Chaque clause et la requête deviennent des vecteurs de poids, et on mesure leur angle (similarité cosinus).], combinés par **fusion de rangs (RRF-Reciprocal Rank Fusion)**^[(BM25 et TF-IDF produisent des scores d’échelles différentes, qu’on ne peut pas additionner. On passe donc par leurs rangs :  
+score = 1/(60 + rang BM25) + 1/(60 + rang TF-IDF)  
+Une clause bien classée par les deux méthodes remonte en tête. La constante 60 est la valeur usuelle : elle évite qu’un seul 1er rang écrase tout le reste.].  
+
+4. **Génération** : un JSON avec la garantie, la décision, la clause citée, la priorité, le montant et le signal « à vérifier ».  
+
+5. **Seuil de confiance** : l’écart entre les deux meilleurs scores BM25 décide si le dossier part en automatique ou en revue humaine.  
+
+
+## Démonstration sur un dossier
+
+
+**rappelons les conditions générales**.
+
+```{r demo-setup}
+source("rag.R")
+chunks <- load_chunks("data/conditions_generales.md")
+ix <- build_index(chunks)
+cat(length(chunks), "chunks,", length(ix$clause_ids), "clauses indexées\n")
+```
+
+**On prend la première déclaration du jeu de test**.
+
+```{r demo-claim2, message=FALSE, warning=FALSE}
+ex <- claims[claims$split == "test", ][1, ]
+cat("Déclaration :\n", ex$texte, "\n\n")
+
+```
+
+**Requête après nettoyage**.
+```{r demo-claim2 , message=FALSE, warning=FALSE}
+
+cat("Requête après nettoyage :\n", clean_query(ex$texte), "\n\n")
+str(extract_fields(ex$texte))
+```
+
+**Voici les trois clauses les mieux classées (fusion RRF, filtre produit actif)** :
+
+```{r demo-top3}
+r <- search(ix, clean_query(ex$texte), "rrf", product = ex$produit)
+top <- r$order[1:3]
+kable(data.frame(rang = 1:3, clause = ix$clause_ids[top], type = ix$cl$type[top],
+                 titre = ix$cl$titre[top], score_rrf = round(r$score[top], 4)), row.names = FALSE)
+```
+
+Et la sortie du pipeline pour ce dossier, à comparer avec le label attendu.   
+C’est simplement la première ligne du jeu de test, et ici le pipeline a raison ; il se trompe sur environ un dossier sur quatre pour la décision (voir plus bas).
+
+```{r demo-sortie}
+out <- run_pipeline(ix, ex)
+kable(data.frame(champ = c("clause citée", "décision", "priorité", "signal à vérifier"),
+                 prédit = c(out$pred_clause, out$pred_decision, out$pred_priorite, out$pred_flag),
+                 attendu = c(ex$clause_id, ex$decision, ex$priorite, ex$flag_verif)), row.names = FALSE)
+```
+
+# Étape 3 : évaluation sur le jeu de test
+
+Les résultats sont lus dans `results/metrics.json`, produit par `run_eval.R`.   
+Ils ne sont donc pas recalculés ici.
+
+```{r metrics}
+m <- fromJSON("results/metrics.json")
+tab <- function(l) as.data.frame(t(sapply(l, unlist)))
+```
+
+## Retrieval
+
+La bonne clause est-elle dans les k premières ? (`recall@k`^[Ce sont deux mesures de la qualité du retrieval : la bonne clause (celle qui a servi à écrire la déclaration) est-elle bien dans les résultats, et à quel rang ?], et `mrr`^[] pour le rang moyen inversé)
+
+`Recall@k` : la part des déclarations pour lesquelles la bonne clause figure parmi les k premières retrouvées.  
+1. **`Recall@1`** : la bonne clause est classée première.  
+2. **`Recall@3`** : elle est dans le top 3.  
+3. **Exemple** : sur 100 déclarations, si la bonne clause est 1ʳᵉ pour 80 d’entre elles et dans le top 3 pour 92, alors **`recall@1`** = 0,80 et **`recall@3`** = 0,92.  
+C’est utile parce que le générateur ne voit que les k clauses retrouvées : si la bonne n’y est pas, il ne peut pas la citer.  
+
+`MRR (Mean Reciprocal Rank, rang moyen inversé)` : pour chaque déclaration, on prend 1 / (rang de la bonne clause), puis on fait la moyenne.
+
+1. **Rang 1** donne 1, rang 2 donne 0,5, rang 3 donne 0,33, rang 10 donne 0,1.
+2. **Exemple**  : rangs 1, 2 et 4 donnent (1 + 0,5 + 0,25) / 3 ≈ 0,58.  
+
+**Le MRR récompense plus un bon rang qu’un rang moyen : passer du rang 2 au rang 1 compte beaucoup, passer du rang 9 au rang 10 presque pas. Il vaut 1 si la bonne clause est toujours première.**
+
+**Différence** : le `recall@k` est un oui/non (dans le top k ou pas), alors que le MRR tient compte de la position exacte. Les deux ensemble donnent l’image complète.   
+Dans run_eval.R, ils sont calculés pour BM25, TF-IDF et RRF, et c’est ce qui sert dans l’ablation.
+
+```{r retrieval-tab}
+kable(round(tab(m$retrieval), 4), caption = paste0("Jeu de test, n = ", m$n_test))
+```
+
+**BM25 seul fait pratiquement aussi bien que la fusion RRF** : sur ces données, la fusion n’apporte rien.
+
+## Ce qui a amélioré le retrieval
+
+```{r ablation-tab}
+ab <- tab(m$ablation_rrf)
+kable(round(ab[, c("recall@1", "recall@3", "recall@5", "decision_acc")], 3),
+      caption = "Ablation (fusion RRF) : du RAG naïf au RAG final")
+```
+
+```{r fig1, echo=FALSE}
+include_graphics("results/figures/fig1_retrieval_ablation.png")
+```
+
+Le **filtre produit** et le **nettoyage de requête** pèsent plus que la fusion de scores : le bruit administratif et la confusion entre produits étaient les vrais problèmes.
+
+## RAG ou modèle supervisé ?
+
+La baseline est une régression multinomiale (`nnet::multinom`) sur TF-IDF, entraînée sur les 176 dossiers de dev.
+
+```{r baseline-tab}
+kable(data.frame(
+  modèle = c("RAG naïf", "RAG final (générateur simulé)", "Baseline supervisée", "Plafond : bon choix dans le top-3"),
+  `exactitude de la décision` = pct(c(m$ablation_rrf$naif$decision_acc, m$pipeline$rrf$decision_acc,
+                                       m$baseline_ml$decision_acc, m$pipeline$rrf$citation_in_top3)),
+  check.names = FALSE))
+```
+
+```{r fig2, echo=FALSE}
+include_graphics("results/figures/fig2_decision_accuracy.png")
+```
+
+Sur des données gabarits, **le modèle supervisé gagne**. Le RAG n’exige aucun label, cite ses sources et suit une clause modifiée sans réentraînement. Le plafond n’est pas un résultat : c’est une borne, celle d’un lecteur parfait qui choisirait la bonne clause parmi le top-3.
+
+## Automatiser avec un garde-fou
+
+Le seuil de confiance est **choisi sur dev** pour viser 90 % d’exactitude, puis **appliqué au test**.
+
+```{r selective-tab}
+s <- m$selective
+kable(data.frame(
+  mesure = c("Seuil retenu", "Part automatisée (dev)", "Part automatisée (test)", "Exactitude des dossiers automatisés (test)", "Erreurs parmi les automatisés"),
+  valeur = c(round(s$tau, 3), pct(s$dev_automation_rate), pct(s$test_automation_rate), pct(s$test_accuracy_auto),
+             paste(s$test_errors_in_auto, "sur", s$test_n_auto))))
+```
+
+```{r fig3, echo=FALSE}
+include_graphics("results/figures/fig3_selective_prediction.png")
+```
+
+**Le seuil ne s’est pas transféré** : l’exactitude sur le test est sous la cible de 90 %. C’est un résultat négatif que l’on garde. En pratique, on calibre sur un jeu séparé, avec une marge.
+
+# Étape 4 : business case illustratif
+
+`R/roi.R` convertit l’automatisation et le taux d’erreur en heures économisées, puis en gain net annuel. **Seuls ces deux taux sont mesurés** ; volume, coûts et durées sont des hypothèses à remplacer par les chiffres de l’entreprise visée.
+
+```{r roi-tab}
+roi <- read.csv("results/roi.csv", encoding = "UTF-8", check.names = FALSE)
+kable(roi, col.names = c("Scénario", "Automatisation", "Erreurs", "Minutes / dossier", "Heures économisées",
+                         "Gain brut (€)", "Gain net / an (€)", "Retour (mois)"), format.args = list(big.mark = " "))
+```
+
+
+
+# Du prototype à un vrai LLM
+
+`R/llm_ellmer.R` remplace le générateur simulé par un appel LLM à **sortie structurée** (`ellmer::type_object`). Un **garde-fou** bascule le dossier en « à vérifier » si la clause citée n’est pas parmi les passages fournis.
+
+```{r llm, eval=FALSE}
+# Sys.setenv(ANTHROPIC_API_KEY = "...")
+# source("llm_ellmer.R")
+# preds <- run_pipeline_llm(ix, claims[claims$split == "test", ], k = 5)
+```
+
+Ce bloc n’est pas exécuté ici, car expres nous ne lui avons pas donné de clé API.
+
+# Limites et suite
+
+**Resultats actuels**
+
+Ce que ça implique pour tes résultats :
+
+Si le retrieval se trompe sur la clause, la décision se trompe aussi : le simulateur ne rattrape rien. C’est pourquoi le RAG fait 76 % sur la décision, contre 82 % de plafond avec le top-3.
+La priorité (98 %) et le signal « à vérifier » sont presque parfaits parce que le simulateur utilise les mêmes règles que celles qui ont créé les labels. C’est circulaire : ces chiffres ne prouvent rien sur un vrai LLM, et il vaut mieux ne pas les mettre en avant en entretien.
+Les résultats solides sont ceux du retrieval, c’est-à-dire la bonne clause dans le top-k. Ils ne dépendent pas du simulateur.
+
+**Limites**
+
+- Données générées par gabarits, plus propres que de vraies déclarations.
+- Générateur simulé : aucune conclusion possible sur la qualité d’un vrai LLM.
+- Retrieval lexical uniquement, sans embeddings.
+- Seuil de confiance mal calibré.
+Ce qu’un vrai LLM ferait en plus : lire la déclaration et plusieurs clauses, puis choisir laquelle s’applique, même quand le retrieval se trompe de rang. Il rédigerait aussi la justification.  
+
+
+
+**Suite**
+
+1. Mesurer un vrai LLM sur le top-5, avec le même jeu de test.
+2. Ajouter des embeddings et un re-ranker (`ragnar`) et comparer au lexical.
+3. Recalibrer le seuil sur un jeu séparé, avec une marge.
+4. Tester sur de vraies conditions générales anonymisées.
+
+<!-- # Reproduire -->
+
+<!-- ```bash -->
+<!-- Rscript run_all.R                       # tout enchaîner (≈ 2 min) -->
+<!-- Rscript -e 'rmarkdown::render("notebook.Rmd")'   # générer ce notebook en HTML -->
+<!-- ``` -->
+
+<!-- ```{r session, echo=FALSE} -->
+<!-- cat("R", paste(R.version$major, R.version$minor, sep = "."), "| packages :", paste(c("jsonlite", "ggplot2", "nnet", "knitr", "rmarkdown"), collapse = ", ")) -->
+<!-- ``` -->

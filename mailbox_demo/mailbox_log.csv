@@ -1,0 +1,6 @@
+"time","message_id","from","subject","ref","produit","pred_clause","pred_decision","pred_priorite","confidence","route","status"
+"2026-11-17 16:32:52","<demo-1@client.example>","Jean Dupont <jean.dupont@example.org>","Déclaration de sinistre","SIN-20261117-001","AUTO","AUTO-RC-X","exclu","moyenne",0.293509,"automatic","answered"
+"2026-11-17 16:32:53","<demo-2@client.example>","Aicha Benali <aicha.benali@example.org>","Sinistre habitation","SIN-20261117-002","HAB","HAB-INC-X","exclu","haute",1,"human review","answered"
+"2026-11-17 16:32:53","<demo-3@client.example>","Luc Martin <luc.martin@example.org>","Sinistre auto","SIN-20261117-003","AUTO","AUTO-VOL-C","couvert","moyenne",0,"human review","answered"
+"2026-11-17 16:32:53","<demo-4@client.example>","Sophie Leroy <sophie.leroy@example.org>","Re: mon dossier","SIN-20261117-004","HAB","HAB-RC-X","exclu","moyenne",0.063125,"human review","answered"
+"2026-11-17 16:32:53","<demo-5@client.example>","Absence <no-reply@example.org>","Absence du bureau",NA,NA,NA,NA,NA,NA,NA,"skipped (automatic or empty)"

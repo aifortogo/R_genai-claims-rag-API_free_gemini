@@ -1,0 +1,24 @@
+From: Sophie Leroy <sophie.leroy@example.org>
+To: claims.triage.quelea@gmail.com
+Subject: Re: mon dossier
+Message-ID: <demo-4@client.example>
+X-Demo-Claim-Id: C0008
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="BND42"
+
+--BND42
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Bonjour,
+
+Madame, Monsieur, Le moteur a lâché, joint de culasse, je veux un remboursement. Coût approximatif : environ 3650 euros. J'ai les factures et des photos. Les faits datent d'il y a 33 jours. Mon numéro de contrat est 8053040. Je suis client chez vous depuis des années.
+
+Cordialement,
+Sophie Leroy
+
+--BND42
+Content-Type: text/html; charset=UTF-8
+
+<html><body><p>Madame, Monsieur, Le moteur a lâché, joint de culasse, je veux un remboursement. Coût approximatif : environ 3650 euros. J'ai les factures et des photos. Les faits datent d'il y a 33 jours. Mon numéro de contrat est 8053040. Je suis client chez vous depuis des années.</p></body></html>
+--BND42--

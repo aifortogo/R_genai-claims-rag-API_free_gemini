@@ -1,0 +1,15 @@
+From: Jean Dupont <jean.dupont@example.org>
+To: claims.triage.quelea@gmail.com
+Subject: Déclaration de sinistre
+Message-ID: <demo-1@client.example>
+X-Demo-Claim-Id: C0002
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Bonjour,
+
+Accident en roulant sans permis valable, mon permis était suspendu, l'autre véhicule est endommagé. Coût approximatif : 2.350 euros.
+
+Cordialement,
+Jean Dupont
+

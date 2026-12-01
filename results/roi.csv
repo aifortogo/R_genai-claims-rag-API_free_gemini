@@ -1,0 +1,4 @@
+"scenario","automatisation","erreur_auto","minutes_par_dossier","heures_economisees","gain_brut_eur","gain_net_annuel_eur","retour_sur_investissement_mois"
+"prudent",0.4,0.15,4.92,2053,112933,52133,20.7
+"base (mesuré)",0.634,0.151,3.93,2710,149054,88254,12.2
+"optimiste",0.7,0.07,2.54,3640,200200,139400,7.7

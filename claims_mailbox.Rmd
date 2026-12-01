@@ -1,0 +1,401 @@
+---
+title: "Claims triage by e-mail: a mailbox that reads, triages and replies"
+subtitle: "Local **RAG**(<span style='background-color: #b2f4f4c0;'>Retrieval</span>-<span style='background-color: #7FFF00;'>Augmented</span> <span style='background-color: #FF8C69;'>Generation</span>)  From <span style='background-color: #FFFF00;'>**received claim email**</span> to  <span style='background-color: #FFFF00;'>**claim answer**</span>"
+author: "Maurice Teko"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+params:
+  mode: "live"                 # "demo": local .eml files (no network). "live": real IMAP / SMTP mailbox.
+  disclose_decision: FALSE     # TRUE: the claimant also gets the preliminary decision. FALSE: acknowledgement only.
+  handler_to: "claims.triage.quelea@gmail.com"   # internal address that receives every triage summary
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+# When the chunks are run by hand (not rendered), `params` does not exist: define it here. Edit the values as needed.
+if (!exists("params")) params <- list(mode = "demo", disclose_decision = FALSE, handler_to = "claims.triage.quelea@gmail.com")
+```
+
+
+```{r packages, message=FALSE, warning=FALSE}
+#rm(list = ls())
+# update.packages(ask = FALSE, repos = 'https://cran.rstudio.org')
+# install.packages('knitr', repos = c('https://xran.yihui.name', 'https://cran.rstudio.org'))
+library(jsonlite)
+library(knitr)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", out.width = "90%")
+invisible(Sys.setlocale("LC_ALL", "C.UTF-8"))
+pct <- function(x) paste0(formatC(100 * x, format = "f", digits = 1), "%")
+```
+
+## Table of contents
+
+```
+claimant ──▶e-mail──▶ claims mailbox (IMAP)
+                          │  1. read the unseen e-mails
+                          │  2. clean the text (greeting, signature, quotes, HTML)
+                          │  3. RAG triage: product, clause, decision, priority, amount, delay, flag, confidence
+                          │  4. route: automatic lane (confidence >= tau) or human review
+                          ▼
+              SMTP ──▶ acknowledgement to the claimant
+                  └──▶ triage summary to the claims handlers
+```
+
+The triage model is the pipeline previously implemented with the function <span style='background-color: #b2f4f4c0;'>`R/rag.R`</span>  (the same one evaluated in <span style='background-color: #FF8C69;'>`run_eval.R`</span> ).   
+Everything is in R: the mailbox
+connection uses the `curl` package (IMAP and SMTP are built into libcurl), so there is nothing else to install.
+
+**Two modes**, chosen with the `mode` parameter above:
+
+* **demo** (default): the "mailbox" is the folder `mailbox_demo/inbox/` with `.eml` files; the replies are written to
+  `mailbox_demo/outbox/`. No network, no password. Use it to test.
+* **live**: reads a real mailbox over IMAP and sends the replies over SMTP. Credentials come from environment variables.
+
+> **Safe by default.**The claimant receives an *acknowledgement* with a reference number.  
+The preliminary decision
+> goes to the claims handlers.   
+On the synthetic test set the pipeline is right on 76% of decisions (85% on the claims
+> that pass the confidence threshold), so a coverage decision should not be sent to a customer without a human check.  
+> Set `disclose_decision: TRUE` only if you accept that.
+
+## 1. The Triage engine
+
+call back the RAG function previously implemented and used for the genai_claims
+```{r engine0}
+source("E:/data/Projects/Gen_AI_business_case_with_RAG/Triage_et_extraction_de_sinistre/genai-claims-rag/R_genai-claims-rag-API-free/rag.R")          # pipeline functions + ROOT
+
+```
+
+and also the run_eval function  previously implemented and used for the genai_claims
+
+```{r engine1}
+         # pipeline functions + ROOT
+p <- "E:/data/Projects/Gen_AI_business_case_with_RAG/Triage_et_extraction_de_sinistre/genai-claims-rag/R_genai-claims-rag-API-free"
+file.exists(p)                              # does the folder exist?
+list.files(p, recursive = TRUE, pattern = "run_eval")   # where is run_eval.R?
+
+
+ix  <- build_index(load_chunks(file.path(ROOT, "data", "conditions_generales.md")))
+# Confidence threshold chosen on dev by run_eval.R (selective prediction); fallback 0.3 if the file is missing.
+mj  <- file.path(ROOT, "results", "metrics.json")
+TAU <- if (file.exists(mj)) jsonlite::fromJSON(mj)$selective$tau else 0.3
+cat(sprintf("%d clauses indexed; confidence threshold tau = %.3f\n", length(ix$clause_ids), TAU))
+```
+
+An e-mail does not say whether it concerns home (HAB) or car (AUTO) insurance, but the pipeline needs the product
+(it filters the clauses). We find it with a first search over **all** clauses: the product of the best clause is
+taken, then the normal pipeline runs with the product filter.
+
+```{r triage}
+# text -> one-row data.frame with the triage result
+triage_text <- function(text) {
+  first   <- search(ix, clean_query(text), "rrf")                  # no product filter
+  product <- ix$cl$produit[first$order[1]]
+  res <- run_pipeline(ix, data.frame(claim_id = "mail", texte = text, produit = product, stringsAsFactors = FALSE), "rrf")
+  cl  <- ix$cl[ix$cl$clause_id == res$pred_clause, ]
+  res$produit <- product
+  res$clause_titre <- cl$titre
+  res$route <- if (res$confidence >= TAU && res$pred_flag == 0) "automatic" else "human review"
+  res
+}
+triage_text("Mon voisin a laiss\u00e9 un robinet ouvert, l'eau a travers\u00e9 mon plafond. D\u00e9g\u00e2ts estim\u00e9s \u00e0 1.200 euros.")[, c("produit", "pred_clause", "pred_decision", "pred_priorite", "confidence", "route")]
+```
+
+## 2. Reading an e-mail
+
+Small parser in base R: headers (with RFC 2047 encoded words), `multipart` bodies, base64 and quoted-printable,
+HTML fallback, then removal of the greeting, the signature and quoted replies.
+
+```{r parser}
+decode_qp <- function(x) {
+  x <- gsub("=\r?\n", "", x)
+  m <- gregexpr("=[0-9A-Fa-f]{2}", x)
+  regmatches(x, m) <- lapply(regmatches(x, m), function(h) vapply(h, function(s) rawToChar(as.raw(strtoi(substr(s, 2, 3), 16L))), ""))
+  Encoding(x) <- "UTF-8"; x
+}
+decode_b64 <- function(x) { r <- jsonlite::base64_dec(gsub("[^A-Za-z0-9+/=]", "", x)); out <- rawToChar(r); Encoding(out) <- "UTF-8"; out }
+decode_header <- function(x) {                      # "=?UTF-8?B?...?=" and "=?UTF-8?Q?...?="
+  pat <- "=\\?([^?]+)\\?([BbQq])\\?([^?]*)\\?="
+  m <- gregexpr(pat, x)
+  regmatches(x, m) <- lapply(regmatches(x, m), function(w) vapply(w, function(s) {
+    p <- regmatches(s, regexec(pat, s))[[1]]
+    if (toupper(p[3]) == "B") decode_b64(p[4]) else decode_qp(gsub("_", " ", p[4]))
+  }, ""))
+  x
+}
+split_message <- function(lines) {                  # -> list(headers = named list (lower case), body = character)
+  i <- which(!nzchar(sub("\r$", "", lines)))[1]
+  hl <- if (is.na(i)) lines else lines[seq_len(i - 1)]
+  body <- if (is.na(i)) "" else paste(lines[-seq_len(i)], collapse = "\n")
+  hl <- sub("\r$", "", hl)
+  hl <- hl[nzchar(hl)]
+  cont <- grepl("^[ \t]", hl)                       # unfold continuation lines
+  grp <- cumsum(!cont); hl <- tapply(hl, grp, function(z) paste(trimws(z), collapse = " "))
+  nm <- tolower(sub(":.*$", "", hl)); val <- trimws(sub("^[^:]*:", "", hl))
+  list(headers = setNames(as.list(val), nm), body = body)
+}
+decode_body <- function(h, body) {                  # decodes one MIME part according to its headers
+  cte <- tolower(h[["content-transfer-encoding"]] %||% "7bit")
+  if (cte == "base64") decode_b64(body) else if (cte == "quoted-printable") decode_qp(body) else { Encoding(body) <- "UTF-8"; body }
+}
+`%||%` <- function(a, b) if (is.null(a)) b else a
+body_text <- function(h, body) {                    # text/plain preferred, else HTML stripped of its tags
+  ct <- h[["content-type"]] %||% "text/plain"
+  if (grepl("multipart", ct, ignore.case = TRUE)) {
+    bd <- sub('.*boundary="?([^";]+)"?.*', "\\1", ct)
+    parts <- strsplit(body, paste0("\r?\n?--", gsub("([.+*?^$()\\[\\]{}|\\\\])", "\\\\\\1", bd, perl = TRUE), "(--)?\r?\n?"), perl = TRUE)[[1]]
+    parts <- parts[nzchar(trimws(parts))]
+    txt <- lapply(parts, function(p) { s <- split_message(strsplit(p, "\n", fixed = TRUE)[[1]]); list(h = s$headers, t = body_text(s$headers, s$body)) })
+    plain <- Filter(function(z) grepl("text/plain|^$", z$h[["content-type"]] %||% "", ignore.case = TRUE) && nzchar(z$t), txt)
+    return(if (length(plain)) plain[[1]]$t else if (length(txt)) txt[[1]]$t else "")
+  }
+  t <- decode_body(h, body)
+  if (grepl("text/html", ct, ignore.case = TRUE)) t <- gsub("&nbsp;", " ", gsub("<[^>]+>", " ", gsub("(?is)<(style|script).*?</\\1>", "", t, perl = TRUE)))
+  t
+}
+clean_mail_body <- function(t) {                    # removes quoted lines, greeting and signature
+  l <- strsplit(gsub("\r", "", t), "\n", fixed = TRUE)[[1]]
+  l <- l[!grepl("^>", l)]
+  cut <- grep("^(--\\s*$|cordialement|bien \u00e0 vous|bien cordialement|salutations|envoy\u00e9 de mon|sent from my)", l, ignore.case = TRUE)[1]
+  if (!is.na(cut)) l <- l[seq_len(cut - 1)]
+  l <- l[!grepl("^\\s*(bonjour|bonsoir|madame|monsieur|chers?|hello)\\b[^.!?]{0,40}[,.!]?\\s*$", l, ignore.case = TRUE)]
+  trimws(gsub("\\s+", " ", paste(l, collapse = " ")))
+}
+parse_mail <- function(lines) {
+  s <- split_message(lines); h <- s$headers
+  from <- decode_header(h[["from"]] %||% "")
+  list(message_id = h[["message-id"]] %||% paste0("<", digest_id(lines), ">"),
+       from = from, from_addr = sub(".*<([^>]+)>.*", "\\1", from),
+       subject = decode_header(h[["subject"]] %||% ""),
+       auto = !is.null(h[["auto-submitted"]]) && tolower(h[["auto-submitted"]]) != "no" || !is.null(h[["x-autoreply"]]) ||
+              grepl("no-?reply|mailer-daemon|postmaster", from, ignore.case = TRUE),
+       text = clean_mail_body(body_text(h, s$body)))
+}
+digest_id <- function(lines) sprintf("%08x", sum(utf8ToInt(substr(paste(lines, collapse = ""), 1, 2000)) * seq_len(min(2000, nchar(paste(lines, collapse = ""))))) %% 4294967295)
+```
+
+## 3. Writing the replies
+
+Two e-mails per claim: an **acknowledgement** to the claimant (French) and a **triage summary** to the handlers.
+Replies are marked `Auto-Submitted: auto-replied` so that no mail loop can start, and mails with that header
+(or from `no-reply` addresses) are never answered.
+
+```{r compose}
+enc_subject <- function(x) paste0("=?UTF-8?B?", jsonlite::base64_enc(charToRaw(enc2utf8(x))), "?=")
+build_mail <- function(from, to, subject, body, in_reply_to = NULL) {
+  lt <- Sys.getlocale("LC_TIME"); Sys.setlocale("LC_TIME", "C"); on.exit(Sys.setlocale("LC_TIME", lt))
+  b64 <- gsub("(.{76})", "\\1\r\n", jsonlite::base64_enc(charToRaw(enc2utf8(body))))
+  paste(c(paste0("From: ", from), paste0("To: ", to), paste0("Subject: ", enc_subject(subject)),
+          paste0("Date: ", format(Sys.time(), "%a, %d %b %Y %H:%M:%S %z")),
+          sprintf("Message-ID: <%s.%d@claims-triage>", format(Sys.time(), "%Y%m%d%H%M%S"), sample.int(1e6, 1)),
+          if (!is.null(in_reply_to)) c(paste0("In-Reply-To: ", in_reply_to), paste0("References: ", in_reply_to)),
+          "Auto-Submitted: auto-replied", "MIME-Version: 1.0", "Content-Type: text/plain; charset=UTF-8",
+          "Content-Transfer-Encoding: base64", "", b64, ""), collapse = "\r\n")
+}
+fmt <- function(x, unit = "") if (is.na(x)) "not found" else paste0(x, unit)
+claim_ref <- function(i) sprintf("SIN-%s-%03d", format(Sys.Date(), "%Y%m%d"), i)
+
+ack_body <- function(ref, res, disclose) {
+  prio <- c(haute = "haute", moyenne = "normale", basse = "standard")[[res$pred_priorite]]
+  txt <- c("Bonjour,", "",
+           sprintf("Nous avons bien re\u00e7u votre d\u00e9claration de sinistre. Elle est enregistr\u00e9e sous la r\u00e9f\u00e9rence %s.", ref),
+           sprintf("Votre dossier est trait\u00e9 en priorit\u00e9 %s. Un gestionnaire en a la charge et reviendra vers vous si des justificatifs sont n\u00e9cessaires.", prio))
+  if (disclose) txt <- c(txt, "", sprintf("Analyse pr\u00e9liminaire automatique (non contractuelle) : %s, au regard de la clause %s (%s).",
+                                          c(couvert = "sinistre a priori couvert", exclu = "sinistre a priori exclu", a_verifier = "sinistre \u00e0 v\u00e9rifier")[[res$pred_decision]],
+                                          res$pred_clause, res$clause_titre))
+  paste(c(txt, "", "Cordialement,", "Le service Sinistres", "(message automatique, merci de conserver la r\u00e9f\u00e9rence)"), collapse = "\n")
+}
+handler_body <- function(ref, mail, res) {
+  paste(c(sprintf("Claim %s from %s", ref, mail$from), "",
+          sprintf("Route            : %s", toupper(res$route)),
+          sprintf("Product          : %s", res$produit),
+          sprintf("Cited clause     : %s (%s)", res$pred_clause, res$clause_titre),
+          sprintf("Decision         : %s", res$pred_decision),
+          sprintf("Priority         : %s", res$pred_priorite),
+          sprintf("Amount           : %s", fmt(res$pred_montant, " EUR")),
+          sprintf("Delay            : %s", fmt(res$pred_delai, " days")),
+          sprintf("To verify (flag) : %s", if (res$pred_flag == 1) "YES" else "no"),
+          sprintf("Confidence       : %.2f (automatic lane from %.2f, flag must be 0)", res$confidence, TAU),
+          sprintf("Top 3 clauses    : %s", gsub(";", ", ", res$top3)), "",
+          "Original text (cleaned):", mail$text, "",
+          "Automatic pre-triage: a handler must confirm the decision before any answer on coverage."), collapse = "\n")
+}
+```
+
+## 4. The mailbox connection (live mode)
+
+Credentials never go in the notebook. Put them in `~/.Renviron` (then restart R):
+
+```
+MAIL_USER=claims.triage.quelea@gmail.com
+MAIL_PASS=an-app-password           # Gmail / Microsoft 365: use an app password, not the account password
+IMAP_URL=imaps://imap.gmail.com/INBOX
+SMTP_URL=smtps://smtp.gmail.com:465
+```
+
+```{r imap}
+imap_handle <- function(request = NULL) {
+  h <- curl::new_handle(username = Sys.getenv("MAIL_USER"), password = Sys.getenv("MAIL_PASS"), use_ssl = 3L)
+  if (!is.null(request)) curl::handle_setopt(h, customrequest = request)
+  h
+}
+imap_unseen_uids <- function() {                     # UIDs of the unseen messages
+  r <- curl::curl_fetch_memory(Sys.getenv("IMAP_URL"), imap_handle("UID SEARCH UNSEEN"))
+  as.integer(strsplit(trimws(sub("^\\* SEARCH", "", grep("SEARCH", strsplit(rawToChar(r$content), "\r?\n")[[1]], value = TRUE)[1])), " +")[[1]])
+}
+imap_fetch <- function(uid) strsplit(rawToChar(curl::curl_fetch_memory(paste0(Sys.getenv("IMAP_URL"), ";UID=", uid), imap_handle())$content), "\n", fixed = TRUE)[[1]]
+imap_mark_seen <- function(uid) invisible(curl::curl_fetch_memory(Sys.getenv("IMAP_URL"), imap_handle(paste("UID STORE", uid, "+FLAGS \\Seen"))))
+smtp_send <- function(from_addr, to, message)
+  curl::send_mail(mail_from = from_addr, mail_rcpt = to, message = message, smtp_server = Sys.getenv("SMTP_URL"),
+                  username = Sys.getenv("MAIL_USER"), password = Sys.getenv("MAIL_PASS"))
+```
+
+## 5. Processing the mailbox
+
+`process_mailbox()` handles every unseen e-mail once (the Message-ID is kept in a log, so a message is never
+processed twice) and returns the log.
+
+```{r process}
+DEMO <- file.path(ROOT, "mailbox_demo"); LOG <- file.path(if (params$mode == "demo") DEMO else file.path(ROOT, "results"), "mailbox_log.csv")
+
+fetch_new <- function() {                            # list of raw messages (character vectors of lines) + an id for each
+  if (params$mode == "demo") {
+    f <- list.files(file.path(DEMO, "inbox"), "\\.eml$", full.names = TRUE)
+    setNames(lapply(f, readLines, warn = FALSE, encoding = "UTF-8"), basename(f))
+  } else {
+    u <- imap_unseen_uids(); setNames(lapply(u, imap_fetch), u)
+  }
+}
+deliver <- function(to, message, tag) {              # demo: write a file; live: send over SMTP
+  if (params$mode == "demo") {
+    dir.create(file.path(DEMO, "outbox"), showWarnings = FALSE)
+    writeLines(message, file.path(DEMO, "outbox", paste0(tag, ".eml")), useBytes = TRUE)
+  } else smtp_send(Sys.getenv("MAIL_USER"), to, message)
+}
+
+process_mailbox <- function() {
+  done <- if (file.exists(LOG)) read.csv(LOG, stringsAsFactors = FALSE) else data.frame()
+  msgs <- fetch_new(); out <- list()
+  for (k in seq_along(msgs)) {
+    m <- parse_mail(msgs[[k]])
+    if (nrow(done) && m$message_id %in% done$message_id) next
+    row <- data.frame(time = format(Sys.time()), message_id = m$message_id, from = m$from, subject = m$subject,
+                      status = "", stringsAsFactors = FALSE)
+    if (m$auto || !nzchar(m$text)) {                   # auto-replies, bounces, empty mails: no answer
+      row$status <- "skipped (automatic or empty)"
+    } else {
+      res <- triage_text(m$text); ref <- claim_ref(nrow(done) + length(out) + 1)
+      deliver(m$from_addr, build_mail(Sys.getenv("MAIL_USER", "claims.triage.quelea@gmail.com"), m$from_addr, paste("Re:", m$subject, "-", ref),
+                                      ack_body(ref, res, params$disclose_decision), m$message_id), paste0(ref, "_to_claimant"))
+      deliver(params$handler_to, build_mail(Sys.getenv("MAIL_USER", "claims.triage.quelea@gmail.com"), params$handler_to,
+                                            sprintf("[%s] %s | %s | %s", toupper(res$route), ref, res$pred_priorite, res$pred_clause),
+                                            handler_body(ref, m, res)), paste0(ref, "_to_handler"))
+      row <- cbind(row[, 1:4], ref = ref, res[, c("produit", "pred_clause", "pred_decision", "pred_priorite", "confidence", "route")], status = "answered")
+    }
+    if (params$mode == "live") imap_mark_seen(names(msgs)[k])
+    out[[length(out) + 1]] <- row
+  }
+  cols <- c("time", "message_id", "from", "subject", "ref", "produit", "pred_clause", "pred_decision", "pred_priorite", "confidence", "route", "status")
+  fill <- function(r) { for (c in setdiff(cols, names(r))) r[[c]] <- NA; r[cols] }
+  new <- if (length(out)) do.call(rbind, lapply(out, fill)) else NULL
+  if (!is.null(new)) { all <- if (nrow(done)) rbind(fill(done), new) else new; write.csv(all, LOG, row.names = FALSE) }
+  new
+}
+```
+
+### Demo mailbox
+
+Five test e-mails are written to `mailbox_demo/inbox/`, taken from the **test** claims and written the way real
+mail clients do (plain text, quoted-printable, base64, multipart with HTML) plus one automatic out-of-office message,
+to check that it is ignored. In live mode this chunk does nothing.
+
+```{r demo-inbox}
+if (params$mode == "demo") {
+  unlink(file.path(DEMO, c("inbox", "outbox", "mailbox_log.csv")), recursive = TRUE)
+  dir.create(file.path(DEMO, "inbox"), recursive = TRUE)
+  cl <- read.csv(file.path(ROOT, "data", "claims.csv"), stringsAsFactors = FALSE, encoding = "UTF-8", na.strings = "")
+  tst <- cl[cl$split == "test", ][c(1, 2, 3, 4, 5), ]
+  qp  <- function(x) { b <- utf8ToInt(x); x2 <- vapply(strsplit(x, "")[[1]], function(ch) if (utf8ToInt(ch) > 127) paste0("=", toupper(paste(as.character(charToRaw(ch)), collapse = "=")), "") else ch, ""); paste(x2, collapse = "") }
+  hdr <- function(i, from, subj, extra = NULL) c(paste0("From: ", from), "To: claims.triage.quelea@gmail.com", paste0("Subject: ", subj),
+                                                  sprintf("Message-ID: <demo-%d@client.example>", i), "X-Demo-Claim-Id: ", extra)
+  body <- function(t, name) paste0("Bonjour,\n\n", t, "\n\nCordialement,\n", name, "\n")
+  mk <- list(
+    c(hdr(1, "Jean Dupont <jean.dupont@example.org>", "D\u00e9claration de sinistre"), "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: 8bit", "", body(tst$texte[1], "Jean Dupont")),
+    c(hdr(2, "Aicha Benali <aicha.benali@example.org>", "Sinistre habitation"), "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: quoted-printable", "", qp(body(tst$texte[2], "Aicha Benali"))),
+    c(hdr(3, "Luc Martin <luc.martin@example.org>", "=?UTF-8?B?U2luaXN0cmUgYXV0bw==?="), "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64", "",
+      gsub("(.{76})", "\\1\n", jsonlite::base64_enc(charToRaw(body(tst$texte[3], "Luc Martin"))))),
+    c(hdr(4, "Sophie Leroy <sophie.leroy@example.org>", "Re: mon dossier"), "MIME-Version: 1.0", 'Content-Type: multipart/alternative; boundary="BND42"', "",
+      "--BND42", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: 8bit", "", body(tst$texte[4], "Sophie Leroy"),
+      "--BND42", "Content-Type: text/html; charset=UTF-8", "", paste0("<html><body><p>", tst$texte[4], "</p></body></html>"), "--BND42--"),
+    c(hdr(5, "Absence <no-reply@example.org>", "Absence du bureau", "Auto-Submitted: auto-replied"), "Content-Type: text/plain; charset=UTF-8", "", "Je suis absent jusqu'au lundi.\n")
+  )
+  for (i in seq_along(mk)) writeLines(sub("^X-Demo-Claim-Id: $", paste0("X-Demo-Claim-Id: ", c(tst$claim_id, "none")[i]), mk[[i]]),
+                                      file.path(DEMO, "inbox", sprintf("mail%d.eml", i)), useBytes = TRUE)
+  cat("Written:", paste(list.files(file.path(DEMO, "inbox")), collapse = ", "), "\n")
+}
+```
+
+### Run
+
+```{r run}
+log <- process_mailbox()
+if (is.null(log)) cat("No new e-mail.\n") else log
+```
+
+## 6. Check (demo mode)
+
+In demo mode we know the expected clause and decision of each test claim (header `X-Demo-Claim-Id`), so the
+triage can be checked against the labels.
+
+```{r check}
+if (params$mode == "demo" && !is.null(log)) {
+  ids <- vapply(list.files(file.path(DEMO, "inbox"), full.names = TRUE), function(f) sub("^X-Demo-Claim-Id: *", "", grep("^X-Demo-Claim-Id", readLines(f, warn = FALSE), value = TRUE)), "")
+  names(ids) <- NULL
+  ans <- log[log$status == "answered", ]
+  gold <- cl[match(ids[match(ans$message_id, paste0("<demo-", 1:5, "@client.example>"))], cl$claim_id), c("claim_id", "clause_id", "decision")]
+  data.frame(claim = gold$claim_id, expected_clause = gold$clause_id, predicted_clause = ans$pred_clause,
+             expected_decision = gold$decision, predicted_decision = ans$pred_decision, route = ans$route)
+}
+```
+
+The replies, as the claimant and the handlers receive them (first claim):
+
+```{r show-replies}
+show_eml <- function(f) {
+  s <- split_message(readLines(f, warn = FALSE))
+  cat("To:     ", s$headers[["to"]], "\nSubject:", decode_header(s$headers[["subject"]]), "\n\n", decode_body(s$headers, s$body), "\n", sep = "")
+}
+if (params$mode == "demo") for (f in list.files(file.path(DEMO, "outbox"), "_to_", full.names = TRUE)[1:2]) { cat("=====", basename(f), "=====\n"); show_eml(f) }
+```
+
+## 7. Running it all the time
+
+One run processes what is waiting. To keep the mailbox served, schedule the run.
+
+**Every 5 minutes with cron** (Linux / macOS; on Windows use Task Scheduler with the same command):
+
+```
+*/5 * * * *  cd /path/to/genai-claims-rag-r && Rscript -e 'rmarkdown::render("claims_mailbox.Rmd", params = list(mode = "live"), quiet = TRUE)'
+```
+
+**Or a loop inside an R session** (a server, `tmux`, or RStudio Connect):
+
+```{r loop, eval=FALSE}
+repeat { try(process_mailbox()); Sys.sleep(300) }
+```
+
+## 8. Before going live
+
+| Point | Why |
+|---|---|
+| Use a **dedicated mailbox** and an **app password** | Never the personal password; revocable. |
+| Test with `mode: demo`, then live with one test e-mail | The log (`results/mailbox_log.csv`) shows what was answered. |
+| Keep `disclose_decision: FALSE` until a human reviews | The pipeline is wrong on about 1 decision in 4 (test set), and it is a simulated generator on synthetic data. |
+| Personal data | Claims contain names and health or property details: check GDPR, retention, and where the logs live. |
+| Real LLM | `R/llm_ellmer.R` replaces the simulated generator; the mailbox part does not change. |
+| Loops and spam | Auto-replies are never answered and our replies carry `Auto-Submitted`; add a sender allow-list if the mailbox is public. |

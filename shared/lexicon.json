@@ -1,0 +1,23 @@
+{
+  "_comment": "Source unique pour la normalisation de texte, utilisée à l'identique par Python et R (parité des deux implémentations).",
+  "accents_from": "àâäéèêëîïôöùûüçœæÀÂÄÉÈÊËÎÏÔÖÙÛÜÇ",
+  "accents_to":   "aaaeeeeiioouuucoaAAAEEEEIIOOUUUC",
+  "stopwords": [
+    "le","la","les","un","une","des","de","du","au","aux","et","ou","en","il","elle","ils","elles",
+    "je","tu","nous","vous","ce","cet","cette","ces","mon","ma","mes","ton","ta","tes","son","sa","ses",
+    "notre","nos","votre","vos","leur","leurs","que","qui","quoi","dont","ne","pas","plus","se","sur",
+    "sous","dans","par","pour","avec","sans","est","sont","etait","etre","ete","suis","es","sommes",
+    "etes","ai","as","avons","avez","ont","avait","mais","donc","car","si","comme","tout","tous",
+    "toute","toutes","cela","ca","ici","apres","avant","puis","aussi","tres","bien","deja","encore",
+    "meme","alors","moi","lui","eux","qu","ete","fait","faire"
+  ],
+  "suffixes": [
+    "issements","issement","ations","ation","ements","ement","ments","ment","euses","euse","eurs","eur",
+    "ives","ive","ifs","if","ites","ite","ees","ee","ions","ion","es","er","ez","ent","ant","ait","ais","e","s","x"
+  ],
+  "min_stem": [
+    3,3,3,3,3,3,3,3,3,3,3,3,
+    3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,4,4
+  ],
+  "irregular": {"eaux": "eau", "travaux": "travail", "chevaux": "cheval"}
+}
